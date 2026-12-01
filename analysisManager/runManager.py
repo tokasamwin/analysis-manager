@@ -1,4 +1,5 @@
 from analysisManager import config
+from analysisManager import archive as _archive
 from analysisManager.utils import getDpInputs, hashRow
 from shutil import rmtree as removeFolder
 from json import dump
@@ -31,6 +32,8 @@ class runManager(object):
 		self.routines: Sequence[Any] = routines
 		self.name: str = name
 		self.df: pd.DataFrame = pd.DataFrame()
+		self.archiveWarnings: list[str] = []
+		self.isArchive: bool = False
 		if configuration:
 			self.configuration: dict[str, Any] = configuration
 		else:
@@ -44,12 +47,57 @@ class runManager(object):
 		fname = self.basePath / 'config-{}.json'.format(self._configHash)
 		with open(fname,'w') as f:
 			dump(self.configuration,f,indent=4)
+		try:
+			self.manifest = _archive.writeRunManifest(self)
+		except Exception as error:
+			self.archiveWarnings.append(
+				'could not write run manifest: {}'.format(error)
+			)
 	
+	@classmethod
+	def fromArchive(
+		cls,
+		path: Union[str, Path],
+		loadHistory: bool = True,
+		verify: bool = False,
+	) -> 'runManager':
+		'''Load a read-only run manager from an archived run folder.
+
+		The archive must contain the run-scoped metadata written by newer
+		runManagers (``run.json`` and ``routines/``). Legacy archives fall back
+		to the per-design-point ``inputs.json``/``results.json`` files, but
+		cannot recover routine definitions or Pareto metadata.
+		'''
+		return _archive.loadRunManager(
+			cls,
+			path,
+			loadHistory=loadHistory,
+			verify=verify,
+		)
+
+	def _assertLive(self) -> None:
+		if getattr(self, 'isArchive', False):
+			raise RuntimeError(
+				'This runManager was loaded from an archive and is read-only'
+			)
+
+	def getRoutine(self, key: Union[int, str]) -> Any:
+		'''Return a routine record by index, name, or routine type.'''
+		if isinstance(key, int):
+			return self.routines[key]
+		for routine in self.routines:
+			if getattr(routine, 'name', None) == key:
+				return routine
+			if getattr(routine, 'type', None) == key:
+				return routine
+		raise KeyError('Unknown routine: {}'.format(key))
+
 	def runDP(
 		self,
 		row: Union[pd.Series, dict[str, Any]],
 		runText: Optional[str] = None,
 	) -> dict[str, Any]:
+		self._assertLive()
 		ID = row['ID']
 		results = {}
 		localPath = self.basePath / ID
@@ -85,21 +133,47 @@ class runManager(object):
 			dump(results,f,indent=4)
 		return results
 
+	def _routineIndex(self, routine: Any) -> int:
+		for index, candidate in enumerate(self.routines):
+			if candidate is routine:
+				return index
+		return -1
+
+	def _runRoutine(
+		self,
+		routine: Any,
+		index: int,
+		workers: Any = None,
+		**kwargs: Any,
+	) -> None:
+		self._assertLive()
+		if index < 0:
+			index = len(self.routines)
+		_archive.beginRoutine(self, routine, index, kwargs)
+		try:
+			resultFrame = routine(self.runDP, workers=workers, **kwargs)
+		except BaseException as error:
+			_archive.failRoutine(self, routine, index, repr(error), kwargs)
+			raise
+		_archive.finishRoutine(self, routine, index, resultFrame, kwargs)
+		localDF = resultFrame.copy(deep=True)
+		localDF['Routine'] = routine.name
+		self.df = pd.concat([self.df,localDF],axis=0,ignore_index=True).reset_index(drop=True)
+
 	def runRoutine(
 		self,
 		routine: Any,
 		workers: Any = None,
 		**kwargs: Any,
 	) -> None:
-		localDF = routine(self.runDP,workers = workers,**kwargs).copy(deep=True)
-		localDF['Routine'] = routine.name
-		self.df = pd.concat([self.df,localDF],axis=0,ignore_index=True).reset_index(drop=True)
+		self._runRoutine(routine, self._routineIndex(routine), workers, **kwargs)
 
 	def runRoutines(self, **kwargs: Any) -> None:
-		for routine in self.routines:
-			self.runRoutine(routine,**kwargs)
+		for index, routine in enumerate(self.routines):
+			self._runRoutine(routine, index, **kwargs)
 	
 	def trimIDs(self, *IDs: str) -> None:
+		self._assertLive()
 		for ID in IDs:
 			folder = self.basePath / ID
 			if folder.is_dir():

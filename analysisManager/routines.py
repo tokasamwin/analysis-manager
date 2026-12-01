@@ -24,6 +24,7 @@ from pymoo.optimize import minimize as minimise
 from pymoo.core.mixed import MixedVariableSampling
 from pymoo.core.mixed import MixedVariableMating
 from pymoo.core.mixed import MixedVariableDuplicateElimination
+from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 # pymoo renamed the inequality-constraint count from ``n_con`` to
 # ``n_ieq_constr`` in v0.6; resolve the name so either release is supported.
 _MOO_IEQ_KWARG = (
@@ -35,6 +36,36 @@ import pandas as pd, numpy as np
 from concurrent.futures import ThreadPoolExecutor, as_completed, ProcessPoolExecutor
 from collections.abc import Callable as _Callable, Hashable as _Hashable, Sequence as _Sequence
 from typing import Any as _Any, Optional as _Optional, Union as _Union
+
+def _paretoRanks(
+	frame: pd.DataFrame,
+	fColumns: _Sequence[str],
+	gColumns: _Sequence[str],
+) -> np.ndarray:
+	"""Return non-dominated ranks for a results frame.
+
+	Feasible rows (all constraints ``<= 0``) are ranked with pymoo's
+	non-dominated sorting; infeasible rows receive ``-1``. This is stored in
+	archives so a replay can identify Pareto-front IDs without the original
+	target function.
+	"""
+	ranks = np.full(len(frame), -1.0)
+	if not(len(frame)) or not(fColumns):
+		return ranks
+	fValues = frame.loc[:, list(fColumns)].to_numpy(dtype=float)
+	if gColumns:
+		gValues = frame.loc[:, list(gColumns)].to_numpy(dtype=float)
+		feasible = np.all(gValues <= 0, axis=1)
+	else:
+		feasible = np.ones(len(frame), dtype=bool)
+	if not feasible.any():
+		return ranks
+	feasibleIndices = np.flatnonzero(feasible)
+	fronts = NonDominatedSorting().do(fValues[feasible])
+	for rank, front in enumerate(fronts):
+		ranks[feasibleIndices[np.asarray(front, dtype=int)]] = rank
+	return ranks
+
 
 class routine(object):
 	"""Base class for routines that evaluate points from a sampler.
@@ -162,12 +193,13 @@ class searchRoutine(routine):
 		**kwargs: _Any,
 	) -> None:
 		super().__init__(sampler, configuration = configuration, name = name)
+		self.samplingOptions = dict(kwargs)
+		self.method = kwargs.get('method','grid')
+		self.density = kwargs.get('density',5)
 		self.df = self.sampler.getDF(**kwargs)
 		self.df['ID'] = self.df.apply(hashRow,axis=1,**self.configuration)
-		method = kwargs.get('method','grid')
-		density = kwargs.get('density',5)
 		if not(name):
-			self.name = 'Search routine ({} at {} Density)'.format(method.lower(),density)
+			self.name = 'Search routine ({} at {} Density)'.format(self.method.lower(),self.density)
 	
 	def __call__(
 		self,
@@ -237,8 +269,23 @@ class GAProblem(ElementwiseProblem):
 		self.runFunction = runFunction
 		self.targetFunction = targetFunction
 		self.configuration = configuration
+		self.inputNames = list(variables)
 		self._evaluationsRows = []
+		self._evaluationIds = {}
 		self._index = 1
+
+	def _keyForX(self, x: _Any) -> tuple:
+		"""Build a hashable key from a pymoo individual's variables."""
+		if isinstance(x, dict):
+			return tuple(x.get(name) for name in self.inputNames)
+		return tuple(x[index] for index in range(len(self.inputNames)))
+
+	def idForX(self, x: _Any) -> _Optional[str]:
+		"""Return the archived ID for a pymoo individual's variables."""
+		try:
+			return self._evaluationIds.get(self._keyForX(x))
+		except Exception:
+			return None
 
 	@staticmethod
 	def _violation(value: _Any) -> float:
@@ -261,6 +308,7 @@ class GAProblem(ElementwiseProblem):
 	) -> None:
 		row = dict(row)
 		row["ID"] = hashRow(row, **self.configuration)
+		self._evaluationIds.setdefault(self._keyForX(row), row["ID"])
 		result = self.runFunction(
 			pd.Series(row), 
 			runText="{} Objective Optimisation: Point {}".format(self.nObj, self._index)
@@ -271,8 +319,14 @@ class GAProblem(ElementwiseProblem):
 			out["G"] = [self._violation(c(row)) for c in self.constraints]
 			for i,violation in enumerate(out["G"]):
 				row["G_{}".format(i)] = violation
-		self._evaluationsRows.append(row.copy())
+			row["CV"] = float(sum(max(0.0, float(value)) for value in out["G"]))
+		else:
+			row["CV"] = 0.0
 		out["F"] = self.targetFunction(row)
+		objectiveValues = np.atleast_1d(np.asarray(out["F"], dtype=float))
+		for i,value in enumerate(objectiveValues):
+			row["F_{}".format(i)] = float(value)
+		self._evaluationsRows.append(row.copy())
 
 class optimiseRoutine(routine):
 	def __init__(
@@ -424,6 +478,16 @@ class optimiseRoutine(routine):
 			**mooKwargs
 			)
 		self.df = pd.DataFrame(self.problem._evaluationsRows)
+		fColumns = [
+			column for column in self.df.columns
+			if column.startswith('F_')
+		]
+		gColumns = [
+			column for column in self.constraintColumns
+			if column in self.df.columns
+		]
+		if len(self.df):
+			self.df['pareto_rank'] = _paretoRanks(self.df, fColumns, gColumns)
 		return self.df
 
 	def getFeasibleResults(self) -> pd.DataFrame:
@@ -500,6 +564,7 @@ class surrogateRoutine(routine):
 			raise ValueError('validation_fraction must be between 0 and 1')
 		if error_check_interval < 1:
 			raise ValueError('error_check_interval must be positive')
+		self.startDensity = startDensity
 		self.density = startDensity
 		self.aTol = aTol
 		self.rTol = rTol
@@ -636,6 +701,7 @@ class surrogateRoutine(routine):
 		)
 		for index, row_result in results:
 			row = self.candidates.iloc[index].to_dict()
+			row.pop('ID', None)
 			row['ID'] = hashRow(pd.Series(row), **self.configuration)
 			row.update(row_result)
 			self.df = pd.concat([self.df, pd.DataFrame([row])], ignore_index=True)
