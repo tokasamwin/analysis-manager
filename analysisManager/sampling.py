@@ -152,9 +152,6 @@ discreteClasses=(setDistribution,)
 class definedSampler(object):
 	def __init__(self,**variables: dict[str,_distribution]):
 		self.variables=variables
-		self.lookup = {}
-		for var in variables:
-			self.lookup[var] = variables[var]._label if variables[var]._label else var
 		errantVariables=list(filter(lambda i: type(variables[i]) not in allowedClasses,variables))
 		if len(errantVariables):
 			errorString='Following variables are not in the allowed class types: '
@@ -162,6 +159,9 @@ class definedSampler(object):
 			errorString+='\ndataFrameSearch.definedSampler class {} uses defined classes:\n\t'
 			errorString+='\n\t'.join(['dataFrameSearch.'+fun.__name__ for fun in allowedClasses])
 			raise TypeError(errorString)
+		self.lookup = {}
+		for var in variables:
+			self.lookup[var] = variables[var]._label if variables[var]._label else var
 		self.continuousVariableNames=list(filter(
 			lambda key: type(self.variables[key]) in continuousClasses,
 			self.variables
